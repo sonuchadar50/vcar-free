@@ -33,7 +33,7 @@ public final class SwitchablePreview {
             }
             return config.getBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, false);
         } catch (Throwable t) {
-            LogUtil.log("\u3010CS\u3011SwitchablePreview read failed: " + t);
+            LogUtil.log("【CS】SwitchablePreview read failed: " + t);
             return false;
         }
     }

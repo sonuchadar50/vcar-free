@@ -73,10 +73,12 @@ public class Camera1Handler implements ICameraHandler {
                     HookMain.ori_holder = null;
                     HookMain.mSurfacetexture = (SurfaceTexture) args[0];
                     if (SwitchablePreview.useOriginalCamera()) {
+                        // Real camera mode: hand the app its own SurfaceTexture back and
+                        // leave the camera untouched. Creating a fake texture here and
+                        // switching the preview output later mixes two textures on one
+                        // camera object and the preview ends up black.
                         HookMain.origin_preview_camera = (Camera) chain.getThisObject();
-                        if (HookMain.fake_SurfaceTexture == null) {
-                            HookMain.fake_SurfaceTexture = new SurfaceTexture(10);
-                        }
+                        HookMain.is_hooked = false;
                         originalPreview = true;
                         return chain.proceed(args);
                     }
@@ -175,6 +177,14 @@ public class Camera1Handler implements ICameraHandler {
                 }
                 HookMain.mcamera1 = (Camera) chain.getThisObject();
                 HookMain.ori_holder = (SurfaceHolder) args[0];
+                if (SwitchablePreview.useOriginalCamera()) {
+                    // Real camera mode: keep the app's own SurfaceHolder and let the
+                    // hardware camera render into it. Replacing it with the module's
+                    // fake texture is what makes the preview go black.
+                    HookMain.is_hooked = false;
+                    originalPreview = true;
+                    return chain.proceed(args);
+                }
                 if (HookMain.mSurfacetexture != null) {
                     HookMain.mSurfacetexture = null;
                 }
@@ -233,6 +243,10 @@ public class Camera1Handler implements ICameraHandler {
     }
 
     private void prepareHolderPreviewPlayer() {
+        if (SwitchablePreview.useOriginalCamera()) {
+            // Real camera mode: the hardware camera owns the preview surface.
+            return;
+        }
         if (HookMain.playerManager.mplayer1 == null) {
             HookMain.playerManager.mplayer1 = new MediaPlayer();
         } else {
@@ -283,6 +297,10 @@ public class Camera1Handler implements ICameraHandler {
     }
 
     private void prepareTexturePreviewPlayer() {
+        if (SwitchablePreview.useOriginalCamera()) {
+            // Real camera mode: the hardware camera owns the preview surface.
+            return;
+        }
         if (HookMain.mSurface == null) {
             HookMain.mSurface = new Surface(HookMain.mSurfacetexture);
         } else {
@@ -623,17 +641,27 @@ public class Camera1Handler implements ICameraHandler {
     }
 
     private static boolean bindPreviewOutput(Camera camera, boolean original) throws Throwable {
-        if (original && HookMain.ori_holder != null) {
-            invokeCameraOrigin(camera, "setPreviewDisplay", new Class<?>[] { SurfaceHolder.class },
-                    HookMain.ori_holder);
-        } else {
-            SurfaceTexture texture = original ? HookMain.mSurfacetexture
-                    : (HookMain.ori_holder != null ? HookMain.c1_fake_texture : HookMain.fake_SurfaceTexture);
-            if (texture == null) {
+        if (original) {
+            // Real camera: the preview must go back to the app's own output.
+            if (HookMain.ori_holder != null) {
+                invokeCameraOrigin(camera, "setPreviewDisplay", new Class<?>[] { SurfaceHolder.class },
+                        HookMain.ori_holder);
+                return true;
+            }
+            if (HookMain.mSurfacetexture == null) {
                 return false;
             }
-            invokeCameraOrigin(camera, "setPreviewTexture", new Class<?>[] { SurfaceTexture.class }, texture);
+            invokeCameraOrigin(camera, "setPreviewTexture", new Class<?>[] { SurfaceTexture.class },
+                    HookMain.mSurfacetexture);
+            return true;
         }
+        // Virtual camera: the module's fake texture carries the replacement video.
+        SurfaceTexture texture = HookMain.ori_holder != null ? HookMain.c1_fake_texture
+                : HookMain.fake_SurfaceTexture;
+        if (texture == null) {
+            return false;
+        }
+        invokeCameraOrigin(camera, "setPreviewTexture", new Class<?>[] { SurfaceTexture.class }, texture);
         return true;
     }
 

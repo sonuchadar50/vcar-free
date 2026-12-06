@@ -443,7 +443,10 @@ public class HookMain {
         }
 
         ImageReader imageReader = (ImageReader) thisObject;
-        if (SwitchablePreview.useOriginalCamera()) return chain.proceed(args);
+        if (SwitchablePreview.useOriginalCamera()) {
+            // Real camera mode: return the real frame untouched.
+            return chain.proceed(args);
+        }
         Surface surface = imageReader.getSurface();
         Object result;
         boolean isYuvReader = false;
