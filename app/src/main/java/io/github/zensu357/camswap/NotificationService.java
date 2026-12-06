@@ -41,7 +41,7 @@ public class NotificationService extends Service {
             } else if (ACTION_NEXT_INTERNAL.equals(action)) {
                 handleSwitch(true);
             } else if (ACTION_CAMERA_SOURCE_INTERNAL.equals(action)) {
-                boolean useOriginal = ControlActionHelper.toggleOriginalCamera(this);
+                boolean useOriginal = ControlActionHelper.toggleOriginalCamera(NotificationService.this);
                 NotificationManager nm = getSystemService(NotificationManager.class);
                 if (nm != null) {
                     nm.notify(NOTIFICATION_ID, buildNotification());
