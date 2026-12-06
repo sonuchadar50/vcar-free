@@ -61,6 +61,8 @@ desktop.ini
 *.keystore
 release-key.jks
 camswap_release.jks
+# This fork ships its own signing key so CI builds stay upgradeable.
+!keystore/vcar-free.jks
 releases/
 opencode.json
 .claude/settings.local.json
