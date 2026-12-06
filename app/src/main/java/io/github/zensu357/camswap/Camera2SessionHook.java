@@ -127,6 +127,7 @@ public final class Camera2SessionHook {
 
     // Virtual surface for session hijacking
     private Surface virtualSurface;
+    private CameraDevice currentCameraDevice;
     private SurfaceTexture virtualTexture;
     private HandlerThread virtualSurfaceDrainThread;
     private Handler virtualSurfaceDrainHandler;
@@ -247,6 +248,7 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     isReleasing = false;
+                    currentCameraDevice = (CameraDevice) args[0];
                     needRecreate = true;
                     createVirtualSurface();
                     playerManager.releaseCamera2Resources();
@@ -353,6 +355,12 @@ public final class Camera2SessionHook {
 
     /** Start video playback on all current surfaces. */
     public void startPlayback() {
+        if (SwitchablePreview.useOriginalCamera()) {
+            // The hardware camera owns the surfaces now; do not draw virtual frames over them.
+            playerManager.releaseCamera2Resources();
+            pendingPlayback = false;
+            return;
+        }
         if (readerSurface == null && readerSurface1 == null
                 && previewSurface == null && previewSurface1 == null) {
             LogUtil.log("【CS】延迟播放：所有 surface 为空，等待 addTarget");
@@ -383,6 +391,45 @@ public final class Camera2SessionHook {
             if (pm.c2_renderer != null) pm.c2_renderer.setRotation(0);
             if (pm.c2_renderer_1 != null) pm.c2_renderer_1.setRotation(0);
             LogUtil.log("【CS】WhatsApp 视频通话：预览渲染器旋转已设为 0°");
+        }
+    }
+
+    /**
+     * Live camera-source switch for Camera2.
+     *
+     * <p>Camera2 binds output surfaces when the capture session is created, so the hardware
+     * camera can only take over in a fresh session. We therefore drop the virtual rendering,
+     * mark the virtual surface for recreation and close the camera device: the target app
+     * re-opens the camera, the next session is built with the app's own surfaces (real camera)
+     * or with the virtual surface again (virtual camera), without the app being force-stopped.
+     */
+    public void onCameraSourceChanged() {
+        boolean original = SwitchablePreview.useOriginalCamera();
+        LogUtil.log("【CS】Camera2 相机源切换: "
+                + (original ? "原始相机" : "虚拟相机"));
+        playerManager.releaseCamera2Resources();
+        playerManager.updateCameraSourceVolume();
+        releaseImageWriters(false);
+        previewSurface = null;
+        previewSurface1 = null;
+        readerSurface = null;
+        readerSurface1 = null;
+        lastInitReader = null;
+        lastInitReader1 = null;
+        lastInitPreview = null;
+        lastInitPreview1 = null;
+        pendingPlayback = false;
+        captureBuilder = null;
+        needRecreate = true;
+        CameraDevice device = currentCameraDevice;
+        currentCameraDevice = null;
+        if (device != null) {
+            try {
+                device.close();
+                LogUtil.log("【CS】Camera2 已请求应用重建相机会话");
+            } catch (Throwable t) {
+                LogUtil.log("【CS】Camera2 关闭相机设备失败: " + t);
+            }
         }
     }
 
@@ -664,6 +711,22 @@ public final class Camera2SessionHook {
     }
 
     private List<Surface> rewriteSessionSurfaces(List<?> outputs, String packageName) {
+        if (SwitchablePreview.useOriginalCamera()) {
+            // Real camera mode: hand the app its own surfaces back so the hardware camera
+            // renders into them directly.
+            List<Surface> originals = new ArrayList<>();
+            if (outputs != null) {
+                for (Object output : outputs) {
+                    if (output instanceof Surface) {
+                        originals.add((Surface) output);
+                    }
+                }
+            }
+            if (!originals.isEmpty()) {
+                LogUtil.log("【CS】Camera2 原始相机模式: 直接使用应用 surface");
+                return originals;
+            }
+        }
         LinkedHashSet<Surface> rewritten = new LinkedHashSet<>();
         if (outputs != null) {
             for (Object output : outputs) {
@@ -784,6 +847,20 @@ public final class Camera2SessionHook {
     }
 
     private List<OutputConfiguration> rewriteOutputConfigurations(List<?> outputs, String packageName) {
+        if (SwitchablePreview.useOriginalCamera()) {
+            List<OutputConfiguration> originals = new ArrayList<>();
+            if (outputs != null) {
+                for (Object output : outputs) {
+                    if (output instanceof OutputConfiguration) {
+                        originals.add((OutputConfiguration) output);
+                    }
+                }
+            }
+            if (!originals.isEmpty()) {
+                LogUtil.log("【CS】Camera2 原始相机模式: 直接使用应用 OutputConfiguration");
+                return originals;
+            }
+        }
         List<OutputConfiguration> rewritten = new ArrayList<>();
         boolean hasVirtualOutput = false;
         sessionKeptYuvSurfaces.clear();

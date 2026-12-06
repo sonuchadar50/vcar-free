@@ -111,6 +111,18 @@ public class OverlayControlService extends Service {
         actionPanel.addView(makeSpacer());
         actionPanel.addView(makeActionButton(getString(R.string.overlay_action_rotate), resolveMonetColor(0xFF7D5260),
                 v -> ControlActionHelper.rotateVideo(this)));
+        actionPanel.addView(makeSpacer());
+        ConfigManager overlayConfig = new ConfigManager();
+        overlayConfig.setContext(this);
+        overlayConfig.forceReload();
+        boolean overlayOriginal = overlayConfig.getBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, false);
+        actionPanel.addView(makeActionButton(getString(overlayOriginal
+                        ? R.string.overlay_action_virtual_camera : R.string.overlay_action_original_camera),
+                resolveMonetColor(0xFF386A20), v -> {
+                    boolean useOriginal = ControlActionHelper.toggleOriginalCamera(this);
+                    ((TextView) v).setText(getString(useOriginal
+                            ? R.string.overlay_action_virtual_camera : R.string.overlay_action_original_camera));
+                }));
 
         bubbleView = new TextView(this);
         bubbleView.setText("CS");

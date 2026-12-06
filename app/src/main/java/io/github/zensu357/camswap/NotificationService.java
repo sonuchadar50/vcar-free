@@ -22,6 +22,8 @@ public class NotificationService extends Service {
     private static final String ACTION_PREV_INTERNAL = "io.github.zensu357.camswap.action.PREV_INTERNAL";
     private static final String ACTION_NEXT_INTERNAL = "io.github.zensu357.camswap.action.NEXT_INTERNAL";
     private static final String ACTION_ROTATE_INTERNAL = "io.github.zensu357.camswap.action.ROTATE_INTERNAL";
+    private static final String ACTION_CAMERA_SOURCE_INTERNAL =
+            "io.github.zensu357.camswap.action.CAMERA_SOURCE_INTERNAL";
     private static final String ACTION_EXIT_INTERNAL = "io.github.zensu357.camswap.action.EXIT_INTERNAL";
 
     private ConfigManager configManager;
@@ -38,6 +40,14 @@ public class NotificationService extends Service {
                 handleSwitch(false);
             } else if (ACTION_NEXT_INTERNAL.equals(action)) {
                 handleSwitch(true);
+            } else if (ACTION_CAMERA_SOURCE_INTERNAL.equals(action)) {
+                boolean useOriginal = ControlActionHelper.toggleOriginalCamera(this);
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) {
+                    nm.notify(NOTIFICATION_ID, buildNotification());
+                }
+                android.util.Log.d("Camswap_NOTIF", "相机源切换为: "
+                        + (useOriginal ? "原始相机" : "虚拟相机"));
             } else if (ACTION_ROTATE_INTERNAL.equals(action)) {
                 // 循环切换旋转偏移: 0 -> 90 -> 180 -> 270 -> 0
                 currentRotationOffset = (currentRotationOffset + 90) % 360;
@@ -75,6 +85,7 @@ public class NotificationService extends Service {
         filter.addAction(ACTION_PREV_INTERNAL);
         filter.addAction(ACTION_NEXT_INTERNAL);
         filter.addAction(ACTION_ROTATE_INTERNAL);
+        filter.addAction(ACTION_CAMERA_SOURCE_INTERNAL);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(controlReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -127,6 +138,12 @@ public class NotificationService extends Service {
 
         builder.addAction(new Notification.Action.Builder(null, rotationLabel,
                 getPendingIntent(ACTION_ROTATE_INTERNAL)).build());
+
+        boolean originalCamera = configManager != null
+                && configManager.getBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, false);
+        builder.addAction(new Notification.Action.Builder(null, getString(originalCamera
+                        ? R.string.notif_action_virtual_camera : R.string.notif_action_original_camera),
+                getPendingIntent(ACTION_CAMERA_SOURCE_INTERNAL)).build());
 
         builder.addAction(new Notification.Action.Builder(null, getString(R.string.notif_action_exit),
                 getPendingIntent(ACTION_EXIT_INTERNAL)).build());

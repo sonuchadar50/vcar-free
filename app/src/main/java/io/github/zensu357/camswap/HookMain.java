@@ -135,8 +135,14 @@ public class HookMain {
                         playerManager.releaseAllRenderers();
                         return;
                     }
-                    playerManager.restartAll();
+                    if (!SwitchablePreview.useOriginalCamera()) playerManager.restartAll();
                     camera2Hook.restartYuvDecoderForSourceChange();
+                }
+
+                @Override
+                public void onCameraSourceChanged() {
+                    Camera1Handler.applyCameraSource();
+                    camera2Hook.onCameraSourceChanged();
                 }
 
                 @Override
@@ -437,6 +443,7 @@ public class HookMain {
         }
 
         ImageReader imageReader = (ImageReader) thisObject;
+        if (SwitchablePreview.useOriginalCamera()) return chain.proceed(args);
         Surface surface = imageReader.getSurface();
         Object result;
         boolean isYuvReader = false;

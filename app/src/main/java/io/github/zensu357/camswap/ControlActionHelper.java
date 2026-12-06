@@ -34,6 +34,16 @@ public final class ControlActionHelper {
         return rotation;
     }
 
+    /** Flip between the physical camera and the virtual camera, live. */
+    public static boolean toggleOriginalCamera(Context context) {
+        ConfigManager config = new ConfigManager();
+        config.setContext(context);
+        config.forceReload();
+        boolean original = !config.getBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, false);
+        config.setBoolean(ConfigManager.KEY_USE_ORIGINAL_CAMERA, original);
+        return original;
+    }
+
     public static void setOverlayEnabled(Context context, boolean enabled) {
         ConfigManager configManager = new ConfigManager();
         configManager.setContext(context);
