@@ -75,13 +75,9 @@ public final class Camera2SessionHook {
     // Tracker for Photo Fake
     public final Set<Surface> trackedReaderSurfaces = Collections
             .newSetFromMap(new ConcurrentHashMap<Surface, Boolean>());
-    public final Set<Long> trackedReaderNativeHandles = Collections
-            .newSetFromMap(new ConcurrentHashMap<Long, Boolean>());
     public final Map<Surface, ImageWriter> imageWriterMap = new ConcurrentHashMap<>();
     public final Map<Surface, Integer> surfaceFormatMap = new ConcurrentHashMap<>();
-    public final Map<Long, Integer> surfaceNativeFormatMap = new ConcurrentHashMap<>();
     public final Map<Surface, int[]> surfaceSizeMap = new ConcurrentHashMap<>();
-    public final Map<Long, int[]> surfaceNativeSizeMap = new ConcurrentHashMap<>();
     private final Map<Surface, CachedYuvFrame> cachedYuvFrameMap = new ConcurrentHashMap<>();
     private final Map<Surface, FakeYuvBridge> fakeYuvBridgeMap = new ConcurrentHashMap<>();
     private final Set<Surface> internalFakeYuvReaderSurfaces = Collections
@@ -124,15 +120,14 @@ public final class Camera2SessionHook {
     volatile boolean pendingPlayback = false;
     private volatile boolean yuvBridgeSessionReady = false;
     /** MediaCodec 直出 YUV 解码器，绕过 GL→Bitmap→RGB→YUV 转换链 */
-    public volatile MediaCodecYuvDecoder yuvDecoder;
+    private volatile MediaCodecYuvDecoder yuvDecoder;
 
     // Surface-change tracking: skip redundant initCamera2Players when surfaces unchanged
     private Surface lastInitReader, lastInitReader1, lastInitPreview, lastInitPreview1;
 
-    // Virtual surface pool for session hijacking (supports multiple OutputConfigurations)
-    private final List<Surface> virtualSurfaces = new ArrayList<>();
-    private final List<SurfaceTexture> virtualTextures = new ArrayList<>();
-    private final Map<Surface, Surface> originalToVirtualMap = new ConcurrentHashMap<>();
+    // Virtual surface for session hijacking
+    private Surface virtualSurface;
+    private SurfaceTexture virtualTexture;
     private HandlerThread virtualSurfaceDrainThread;
     private Handler virtualSurfaceDrainHandler;
     private boolean needRecreate;
@@ -149,47 +144,13 @@ public final class Camera2SessionHook {
         }
     };
 
-    /** Check if a surface is one of CamSwap's virtual surfaces. */
-    public synchronized boolean isVirtualSurface(Surface surface) {
-        return surface != null && virtualSurfaces.contains(surface);
-    }
-
     /** Public accessor for Camera2Handler to check/redirect surfaces. */
     public Surface getVirtualSurface() {
-        return createVirtualSurface(0);
-    }
-
-    public final Map<Long, Surface> originalNativeToVirtualMap = new ConcurrentHashMap<>();
-
-    /** Get the matched virtual surface for the original target surface. */
-    public Surface getVirtualSurfaceFor(Surface originalSurface) {
-        if (originalSurface != null) {
-            Surface vs = originalToVirtualMap.get(originalSurface);
-            if (vs != null && vs.isValid()) {
-                return vs;
-            }
-            long handle = getSurfaceNativeHandle(originalSurface);
-            if (handle != 0L) {
-                vs = originalNativeToVirtualMap.get(handle);
-                if (vs != null && vs.isValid()) {
-                    return vs;
-                }
-            }
-            // 如果会话中已经有明确的映射规则，但该 Surface 未被重定向（说明被保留为真实会话目标），
-            // 则绝不能强行返回 virtualSurface，必须返回 null 以保持原始输出！
-            if (!originalToVirtualMap.isEmpty() || !originalNativeToVirtualMap.isEmpty()) {
-                return null;
-            }
-            // 若会话尚未建立或无映射且该 Surface 是明显的预览 SurfaceTexture，才兜底生成 virtualSurface
-            if (isSurfaceTextureSurface(originalSurface)) {
-                return getVirtualSurface();
-            }
-        }
-        return null;
+        return virtualSurface;
     }
 
     /** Mark virtual surface for recreation on next session creation. */
-    public synchronized void invalidateVirtualSurface() {
+    public void invalidateVirtualSurface() {
         needRecreate = true;
     }
 
@@ -198,7 +159,12 @@ public final class Camera2SessionHook {
      * in case onOpened hook didn't fire (ART optimization on obfuscated classes).
      */
     public Surface ensureVirtualSurface() {
-        return createVirtualSurface(0);
+        if (virtualSurface == null || !virtualSurface.isValid()) {
+            needRecreate = true;
+            createVirtualSurface();
+            LogUtil.log("【CS】延迟创建虚拟 Surface（onOpened 未触发回退）");
+        }
+        return virtualSurface;
     }
 
     // Session config
@@ -221,11 +187,11 @@ public final class Camera2SessionHook {
         currentActivityClassName = activityClassName;
     }
 
-    public static boolean isWhatsAppPackage(String packageName) {
+    private boolean isWhatsAppPackage(String packageName) {
         return packageName != null && packageName.toLowerCase(Locale.ROOT).contains("whatsapp");
     }
 
-    public static boolean isLinePackage(String packageName) {
+    private boolean isLinePackage(String packageName) {
         if (packageName == null || packageName.isEmpty()) {
             return false;
         }
@@ -234,37 +200,23 @@ public final class Camera2SessionHook {
                 || normalized.startsWith("jp.naver.line.android:");
     }
 
-    public static boolean shouldUseFakeYuvBridgeForPackage(String packageName) {
+    private boolean shouldUseFakeYuvBridgeForPackage(String packageName) {
         return isWhatsAppPackage(packageName) || isLinePackage(packageName);
     }
 
     private boolean isVoipActivity() {
-        if (currentActivityClassName == null) {
-            return false;
-        }
-        String lower = currentActivityClassName.toLowerCase(Locale.ROOT);
-        return lower.contains("voipserviceactivity")
-                || lower.contains("freecall")
-                || lower.contains("groupcall")
-                || lower.contains("voip2");
-    }
-
-    private boolean isLineScannerActivity() {
         return currentActivityClassName != null
-                && currentActivityClassName.contains("CameraScannerActivity");
+                && currentActivityClassName.contains("VoIPServiceActivity");
     }
 
     private boolean shouldUseYuvPumpForSurface(Surface surface) {
         if (surface == null || !isYuvReaderSurface(surface)) {
             return false;
         }
-        if (shouldUseFakeYuvBridgeForPackage(getCurrentPackageName())) {
-            return true;
-        }
         return isCurrentSessionYuvReaderSurface(surface);
     }
 
-    public String getCurrentPackageName() {
+    private String getCurrentPackageName() {
         if (currentPackageName != null && !currentPackageName.isEmpty()) {
             return currentPackageName;
         }
@@ -403,26 +355,17 @@ public final class Camera2SessionHook {
     public void startPlayback() {
         if (readerSurface == null && readerSurface1 == null
                 && previewSurface == null && previewSurface1 == null) {
-            LogUtil.w("【CS】【SessionHook】【延迟播放】所有播放目标 Surface 均为 null，等待 addTarget 分发..."
-                    + " [preview=" + previewSurface + ", preview1=" + previewSurface1
-                    + ", reader=" + readerSurface + ", reader1=" + readerSurface1 + "]");
+            LogUtil.log("【CS】延迟播放：所有 surface 为空，等待 addTarget");
             pendingPlayback = true;
             return;
         }
         // Skip redundant init when surfaces haven't changed since last call
         if (readerSurface == lastInitReader && readerSurface1 == lastInitReader1
                 && previewSurface == lastInitPreview && previewSurface1 == lastInitPreview1) {
-            LogUtil.log("【CS】【SessionHook】跳过重复 startPlayback：所有 Surface 均未发生改变");
+            LogUtil.log("【CS】跳过重复 startPlayback：surface 未变化");
             pendingPlayback = false;
             return;
         }
-
-        LogUtil.log("【CS】【SessionHook】[触发播放] Camera2 播放器装载 ->"
-                + " preview: " + previewSurface + " (isValid=" + (previewSurface != null && previewSurface.isValid()) + ")"
-                + ", preview1: " + previewSurface1 + " (isValid=" + (previewSurface1 != null && previewSurface1.isValid()) + ")"
-                + ", reader: " + readerSurface + " (isValid=" + (readerSurface != null && readerSurface.isValid()) + ")"
-                + ", reader1: " + readerSurface1 + " (isValid=" + (readerSurface1 != null && readerSurface1.isValid()) + ")");
-
         lastInitReader = readerSurface;
         lastInitReader1 = readerSurface1;
         lastInitPreview = previewSurface;
@@ -431,34 +374,16 @@ public final class Camera2SessionHook {
         playerManager.initCamera2Players(readerSurface, readerSurface1,
                 previewSurface, previewSurface1);
         markYuvBridgeSessionReadyIfPossible();
-        startContinuousYuvPumper();
 
-        int userRotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
-        MediaPlayerManager pm = HookMain.playerManager;
-        if (pm.c2_renderer != null) pm.c2_renderer.setRotation(userRotation);
-        if (pm.c2_renderer_1 != null) pm.c2_renderer_1.setRotation(userRotation);
-        LogUtil.log("【CS】【SessionHook】渲染器旋转角度已应用: " + userRotation + "°");
-    }
-
-    public static long getSurfaceNativeHandle(Surface surface) {
-        if (surface == null) return 0L;
-        try {
-            java.lang.reflect.Field field = Surface.class.getDeclaredField("mNativeObject");
-            field.setAccessible(true);
-            return field.getLong(surface);
-        } catch (Throwable t) {
-            try {
-                String str = surface.toString();
-                int idx = str.indexOf("mNativeObject=");
-                if (idx != -1) {
-                    int end = str.indexOf(")", idx);
-                    if (end != -1) {
-                        return Long.parseLong(str.substring(idx + 14, end).trim());
-                    }
-                }
-            } catch (Throwable ignored) {}
+        // WhatsApp 视频通话：预览渲染器旋转设为 0°，让本机自拍画面方向正确。
+        // YUV 截帧时通过 captureFrameWithRotation 单独应用 video_rotation_offset，
+        // 确保对方看到正确方向。
+        if (isWhatsAppPackage(getCurrentPackageName()) && !whatsappYuvPumpMap.isEmpty()) {
+            MediaPlayerManager pm = HookMain.playerManager;
+            if (pm.c2_renderer != null) pm.c2_renderer.setRotation(0);
+            if (pm.c2_renderer_1 != null) pm.c2_renderer_1.setRotation(0);
+            LogUtil.log("【CS】WhatsApp 视频通话：预览渲染器旋转已设为 0°");
         }
-        return 0L;
     }
 
     public void registerImageReaderSurface(Surface surface, int format, int width, int height) {
@@ -468,40 +393,15 @@ public final class Camera2SessionHook {
         trackedReaderSurfaces.add(surface);
         surfaceFormatMap.put(surface, format);
         surfaceSizeMap.put(surface, new int[] { width, height });
-
-        long handle = getSurfaceNativeHandle(surface);
-        if (handle != 0L) {
-            trackedReaderNativeHandles.add(handle);
-            surfaceNativeFormatMap.put(handle, format);
-            surfaceNativeSizeMap.put(handle, new int[] { width, height });
-        }
     }
 
     public boolean isTrackedReaderSurface(Surface surface) {
-        if (surface == null) return false;
-        if (trackedReaderSurfaces.contains(surface)) return true;
-        long handle = getSurfaceNativeHandle(surface);
-        return handle != 0L && trackedReaderNativeHandles.contains(handle);
+        return surface != null && trackedReaderSurfaces.contains(surface);
     }
 
     public boolean isJpegReaderSurface(Surface surface) {
-        if (surface == null) return false;
         Integer format = surfaceFormatMap.get(surface);
-        if (format == null) {
-            long handle = getSurfaceNativeHandle(surface);
-            if (handle != 0L) format = surfaceNativeFormatMap.get(handle);
-        }
         return format != null && format == ImageFormat.JPEG;
-    }
-
-    public boolean isYuvReaderSurface(Surface surface) {
-        if (surface == null) return false;
-        Integer format = surfaceFormatMap.get(surface);
-        if (format == null) {
-            long handle = getSurfaceNativeHandle(surface);
-            if (handle != 0L) format = surfaceNativeFormatMap.get(handle);
-        }
-        return format != null && format == ImageFormat.YUV_420_888;
     }
 
     public boolean shouldKeepRealReaderSurface(Surface surface) {
@@ -598,6 +498,11 @@ public final class Camera2SessionHook {
         return !shouldUseFakeYuvBridgeForPackage(packageName);
     }
 
+    public boolean isYuvReaderSurface(Surface surface) {
+        Integer format = surfaceFormatMap.get(surface);
+        return format != null && format == ImageFormat.YUV_420_888;
+    }
+
     private Surface getOutputSurface(Object output) {
         if (output instanceof Surface) {
             return (Surface) output;
@@ -637,16 +542,13 @@ public final class Camera2SessionHook {
         if (surface == null || isTrackedReaderSurface(surface)) {
             return;
         }
-        boolean isNew = false;
         if (previewSurface == null) {
             previewSurface = surface;
-            isNew = true;
         } else if (!previewSurface.equals(surface) && previewSurface1 == null) {
             previewSurface1 = surface;
-            isNew = true;
         }
-        if (isNew || pendingPlayback) {
-            LogUtil.log("【CS】addTarget 触发播放 (preview: " + surface + ")");
+        if (pendingPlayback) {
+            LogUtil.log("【CS】addTarget 触发延迟播放 (preview)");
             startPlayback();
         }
     }
@@ -665,16 +567,13 @@ public final class Camera2SessionHook {
             LogUtil.log("【CS】跳过 YUV reader surface 作为播放目标 (无 YUV 兼容): " + surface);
             return;
         }
-        boolean isNew = false;
         if (readerSurface == null) {
             readerSurface = surface;
-            isNew = true;
         } else if (!readerSurface.equals(surface) && readerSurface1 == null) {
             readerSurface1 = surface;
-            isNew = true;
         }
-        if (isNew || pendingPlayback) {
-            LogUtil.log("【CS】addTarget 触发播放 (reader: " + surface + ")");
+        if (pendingPlayback) {
+            LogUtil.log("【CS】addTarget 触发延迟播放 (reader)");
             startPlayback();
         }
     }
@@ -709,63 +608,55 @@ public final class Camera2SessionHook {
     // Virtual surface management
     // =====================================================================
 
-    private synchronized void ensureVirtualDrainThread() {
-        if (virtualSurfaceDrainThread == null || !virtualSurfaceDrainThread.isAlive()) {
-            virtualSurfaceDrainThread = new HandlerThread("CS-VirtualDrain");
-            virtualSurfaceDrainThread.start();
-            virtualSurfaceDrainHandler = new Handler(virtualSurfaceDrainThread.getLooper());
-        }
-    }
-
-    private synchronized void releaseVirtualSurfaces() {
-        for (Surface vs : virtualSurfaces) {
-            if (vs != null) {
-                try {
-                    vs.release();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        virtualSurfaces.clear();
-        for (SurfaceTexture vt : virtualTextures) {
-            if (vt != null) {
-                try {
-                    vt.release();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        virtualTextures.clear();
-        originalToVirtualMap.clear();
-        originalNativeToVirtualMap.clear();
-    }
-
-    private synchronized Surface createVirtualSurface(int index) {
+    private Surface createVirtualSurface() {
         if (needRecreate) {
-            releaseVirtualSurfaces();
-            needRecreate = false;
-        }
-        ensureVirtualDrainThread();
-        while (virtualSurfaces.size() <= index) {
-            int texIndex = 15 + virtualSurfaces.size();
-            SurfaceTexture vt = new SurfaceTexture(texIndex);
-            vt.setDefaultBufferSize(1920, 1080);
-            vt.setOnFrameAvailableListener(st -> {
+            if (virtualTexture != null) {
+                virtualTexture.release();
+                virtualTexture = null;
+            }
+            if (virtualSurface != null) {
+                virtualSurface.release();
+                virtualSurface = null;
+            }
+            // Ensure a drain thread exists to consume camera HAL frames,
+            // preventing buffer queue stall and native crash.
+            if (virtualSurfaceDrainThread == null) {
+                virtualSurfaceDrainThread = new HandlerThread("CS-VirtualDrain");
+                virtualSurfaceDrainThread.start();
+                virtualSurfaceDrainHandler = new Handler(virtualSurfaceDrainThread.getLooper());
+            }
+            virtualTexture = new SurfaceTexture(15);
+            virtualTexture.setDefaultBufferSize(1920, 1080);
+            virtualTexture.setOnFrameAvailableListener(st -> {
                 try {
                     st.updateTexImage();
                 } catch (Exception ignored) {
                 }
             }, virtualSurfaceDrainHandler);
-            Surface vs = new Surface(vt);
-            virtualTextures.add(vt);
-            virtualSurfaces.add(vs);
-            LogUtil.log("【CS】创建虚拟Surface[" + (virtualSurfaces.size() - 1) + "]: " + vs);
+            virtualSurface = new Surface(virtualTexture);
+            needRecreate = false;
+        } else {
+            if (virtualSurface == null) {
+                needRecreate = true;
+                virtualSurface = createVirtualSurface();
+            }
         }
-        return virtualSurfaces.get(index);
+        LogUtil.log("【CS】虚拟Surface已创建");
+        return virtualSurface;
     }
 
-    private Surface createVirtualSurface() {
-        return createVirtualSurface(0);
+    private Surface getSessionSurface(Surface surface) {
+        if (shouldKeepRealReaderSurface(surface)) {
+            return surface;
+        }
+        return createVirtualSurface();
+    }
+
+    private Surface getSessionSurface(Surface surface, String packageName) {
+        if (shouldKeepRealReaderSurfaceForPackage(surface, packageName)) {
+            return surface;
+        }
+        return createVirtualSurface();
     }
 
     private List<Surface> rewriteSessionSurfaces(List<?> outputs) {
@@ -774,102 +665,23 @@ public final class Camera2SessionHook {
 
     private List<Surface> rewriteSessionSurfaces(List<?> outputs, String packageName) {
         LinkedHashSet<Surface> rewritten = new LinkedHashSet<>();
-        sessionKeptYuvSurfaces.clear();
-        int virtualIndex = 0;
         if (outputs != null) {
             for (Object output : outputs) {
                 if (output instanceof Surface) {
                     Surface surface = (Surface) output;
-                    boolean isJpeg = isJpegReaderSurface(surface);
-                    boolean isYuv = isYuvReaderSurface(surface) || shouldKeepYuvReaderSurfaceForPackage(surface, packageName);
-                    boolean isPreview = (virtualIndex == 0 && !isJpeg);
-
-                    if (isPreview) {
-                        Surface vSurface = createVirtualSurface(virtualIndex++);
-                        originalToVirtualMap.put(surface, vSurface);
-                        long handle = getSurfaceNativeHandle(surface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
-                        rememberPreviewSurface(surface);
-                        rewritten.add(vSurface);
-                        LogUtil.log("【CS】SessionSurfaces 替换主预览 Surface -> virtual[0]: " + surface);
-                    } else if (isYuv) {
-                        Surface vSurface = createVirtualSurface(virtualIndex++);
-                        originalToVirtualMap.put(surface, vSurface);
-                        long handle = getSurfaceNativeHandle(surface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
-                        rememberReaderPlaybackSurface(surface);
-                        sessionKeptYuvSurfaces.add(surface);
-                        rewritten.add(vSurface);
-                        LogUtil.log("【CS】SessionSurfaces [方案一替身置换] 替换 YUV Reader Surface -> virtual[" + (virtualIndex - 1) + "]: " + surface);
-                    } else {
+                    if (shouldKeepYuvReaderSurfaceForPackage(surface, packageName)) {
                         rewritten.add(surface);
-                        LogUtil.log("【CS】SessionSurfaces 保留真实辅助/JPEG Surface: " + surface);
+                        sessionKeptYuvSurfaces.add(surface);
+                    } else {
+                        rewritten.add(getSessionSurface(surface, packageName));
                     }
                 }
             }
         }
         if (rewritten.isEmpty()) {
-            rewritten.add(createVirtualSurface(0));
+            rewritten.add(createVirtualSurface());
         }
         return new ArrayList<>(rewritten);
-    }
-
-    public boolean isSurfaceTextureSurface(Surface surface) {
-        if (surface == null) return false;
-        String s = surface.toString();
-        return s.contains("SurfaceTexture") || s.contains("SurfaceView") || s.contains("SurfaceHolder");
-    }
-
-    private List<OutputConfiguration> rewriteOutputConfigurations(List<?> outputs) {
-        return rewriteOutputConfigurations(outputs, getCurrentPackageName());
-    }
-
-    private List<OutputConfiguration> rewriteOutputConfigurations(List<?> outputs, String packageName) {
-        List<OutputConfiguration> rewritten = new ArrayList<>();
-        sessionKeptYuvSurfaces.clear();
-        int virtualIndex = 0;
-        if (outputs != null) {
-            for (Object output : outputs) {
-                if (!(output instanceof OutputConfiguration)) {
-                    continue;
-                }
-                OutputConfiguration config = (OutputConfiguration) output;
-                Surface originalSurface = config.getSurface();
-                boolean isJpeg = isJpegReaderSurface(originalSurface);
-                boolean isYuv = isYuvReaderSurface(originalSurface) || shouldKeepYuvReaderSurfaceForPackage(originalSurface, packageName);
-                boolean isPreview = (virtualIndex == 0 && !isJpeg);
-
-                if (isPreview) {
-                    Surface vSurface = createVirtualSurface(virtualIndex++);
-                    if (originalSurface != null) {
-                        originalToVirtualMap.put(originalSurface, vSurface);
-                        long handle = getSurfaceNativeHandle(originalSurface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
-                        rememberPreviewSurface(originalSurface);
-                    }
-                    rewritten.add(createOutputConfiguration(config, vSurface, packageName));
-                    LogUtil.log("【CS】OutputConfig 替换主预览 Surface -> virtual[0]: " + originalSurface);
-                } else if (isYuv) {
-                    Surface vSurface = createVirtualSurface(virtualIndex++);
-                    if (originalSurface != null) {
-                        originalToVirtualMap.put(originalSurface, vSurface);
-                        long handle = getSurfaceNativeHandle(originalSurface);
-                        if (handle != 0L) originalNativeToVirtualMap.put(handle, vSurface);
-                        rememberReaderPlaybackSurface(originalSurface);
-                        sessionKeptYuvSurfaces.add(originalSurface);
-                    }
-                    rewritten.add(createOutputConfiguration(config, vSurface, packageName));
-                    LogUtil.log("【CS】OutputConfig [方案一替身置换] 替换 YUV Reader Surface -> virtual[" + (virtualIndex - 1) + "]: " + originalSurface);
-                } else {
-                    rewritten.add(createOutputConfiguration(config, originalSurface, packageName));
-                    LogUtil.log("【CS】OutputConfig 保留真实辅助/JPEG Surface: " + originalSurface);
-                }
-            }
-        }
-        if (rewritten.isEmpty()) {
-            rewritten.add(new OutputConfiguration(createVirtualSurface(0)));
-        }
-        return rewritten;
     }
 
     private OutputConfiguration createOutputConfiguration(OutputConfiguration original, Surface surface,
@@ -965,6 +777,40 @@ public final class Camera2SessionHook {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private List<OutputConfiguration> rewriteOutputConfigurations(List<?> outputs) {
+        return rewriteOutputConfigurations(outputs, getCurrentPackageName());
+    }
+
+    private List<OutputConfiguration> rewriteOutputConfigurations(List<?> outputs, String packageName) {
+        List<OutputConfiguration> rewritten = new ArrayList<>();
+        boolean hasVirtualOutput = false;
+        sessionKeptYuvSurfaces.clear();
+        if (outputs != null) {
+            for (Object output : outputs) {
+                if (!(output instanceof OutputConfiguration)) {
+                    continue;
+                }
+                OutputConfiguration config = (OutputConfiguration) output;
+                Surface originalSurface = config.getSurface();
+                if (shouldKeepRealReaderSurfaceForPackage(originalSurface, packageName)
+                        || shouldKeepYuvReaderSurfaceForPackage(originalSurface, packageName)) {
+                    rewritten.add(createOutputConfiguration(config, originalSurface, packageName));
+                    if (shouldKeepYuvReaderSurfaceForPackage(originalSurface, packageName)) {
+                        sessionKeptYuvSurfaces.add(originalSurface);
+                        LogUtil.log("【CS】OutputConfig 保留 YUV reader surface: " + originalSurface);
+                    }
+                } else if (!hasVirtualOutput) {
+                    rewritten.add(createOutputConfiguration(config, createVirtualSurface(), packageName));
+                    hasVirtualOutput = true;
+                }
+            }
+        }
+        if (rewritten.isEmpty()) {
+            rewritten.add(new OutputConfiguration(createVirtualSurface()));
+        }
+        return rewritten;
     }
 
     private SessionConfiguration rewriteSessionConfiguration(SessionConfiguration sessionConfiguration) {
@@ -1285,10 +1131,8 @@ public final class Camera2SessionHook {
         if (clearTrackedReaders) {
             isReleasing = true;
             stopAllWhatsAppYuvPumps();
-            stopContinuousYuvPumper();
         } else {
             stopAllWhatsAppYuvPumps();
-            stopContinuousYuvPumper();
         }
         for (ImageWriter writer : imageWriterMap.values()) {
             try {
@@ -1322,14 +1166,8 @@ public final class Camera2SessionHook {
         }
         ImageReader imageReader = (ImageReader) imageReaderObj;
         Surface surface = imageReader.getSurface();
-        boolean isYuv = false;
-        try {
-            isYuv = imageReader.getImageFormat() == ImageFormat.YUV_420_888;
-        } catch (Throwable ignored) {
-        }
-        String pkg = getCurrentPackageName();
-        boolean isTargetPkg = isWhatsAppPackage(pkg) || isLinePackage(pkg);
-        if (!isYuv || !isTargetPkg) {
+        if (!shouldKeepYuvReaderSurfaceForCurrentPackage(surface)
+                || !shouldUseYuvPumpForSurface(surface)) {
             stopWhatsAppYuvPump(imageReader);
             return;
         }
@@ -1346,7 +1184,6 @@ public final class Camera2SessionHook {
         pump.listener = listenerObj;
         pump.onImageAvailableMethod = null;
         pump.targetHandler = handler;
-        LogUtil.log("【CS】YUV 回调已登记: " + surface + " (ready=" + shouldDriveYuvBridgeNow() + ")");
         if (pump.running || !shouldDriveYuvBridgeNow()) {
             return;
         }
@@ -1505,7 +1342,10 @@ public final class Camera2SessionHook {
     }
 
     public Image acquireFakeWhatsAppYuvImage(Object imageReader, Surface targetSurface) {
-        if (isReleasing || targetSurface == null) {
+        if (isReleasing || targetSurface == null || !shouldKeepYuvReaderSurfaceForCurrentPackage(targetSurface)
+                || !isCurrentSessionYuvReaderSurface(targetSurface)
+                || !isYuvReaderSurface(targetSurface)
+                || !shouldDriveYuvBridgeNow()) {
             return null;
         }
         int width = 0;
@@ -1526,8 +1366,7 @@ public final class Camera2SessionHook {
             }
         }
         if (width <= 0 || height <= 0) {
-            width = 1920;
-            height = 1080;
+            return null;
         }
 
         // 缓存由泵线程 preRefreshYuvCache 预先刷新，这里只读取
@@ -1568,7 +1407,7 @@ public final class Camera2SessionHook {
                 try {
                     copyCachedYuvFrameToImage(cached, inputImage);
                     inputImage.setCropRect(new Rect(0, 0, width, height));
-                    inputImage.setTimestamp(SystemClock.elapsedRealtimeNanos());
+                    inputImage.setTimestamp(System.nanoTime());
                     bridge.writer.queueInputImage(inputImage);
                     queued = true;
                 } finally {
@@ -1798,11 +1637,10 @@ public final class Camera2SessionHook {
         byte[] yPlane = new byte[width * height];
         byte[] uPlane = new byte[(width / 2) * (height / 2)];
         byte[] vPlane = new byte[(width / 2) * (height / 2)];
-        // 使用自然明亮白光/肤色灰度 (Y=180, U=115, V=140)，避免暗光测光算法将画面拉黑
-        Arrays.fill(yPlane, (byte) 180);
-        Arrays.fill(uPlane, (byte) 115);
-        Arrays.fill(vPlane, (byte) 140);
-        return new CachedYuvFrame(width, height, yPlane, uPlane, vPlane, nowMs, SystemClock.elapsedRealtimeNanos(), true);
+        Arrays.fill(yPlane, (byte) 16);
+        Arrays.fill(uPlane, (byte) 128);
+        Arrays.fill(vPlane, (byte) 128);
+        return new CachedYuvFrame(width, height, yPlane, uPlane, vPlane, nowMs, System.nanoTime(), true);
     }
 
     private void copyCachedYuvFrameToImage(CachedYuvFrame cached, Image image) {
@@ -2053,10 +1891,6 @@ public final class Camera2SessionHook {
                     return;
                 }
                 long startMs = SystemClock.elapsedRealtime();
-                try {
-                    pumpDirectYuvFrame(imageReader.getSurface());
-                } catch (Throwable ignored) {
-                }
                 preRefreshYuvCache(YuvCallbackPump.this);
                 dispatchWhatsAppYuvCallback(YuvCallbackPump.this);
                 long elapsed = SystemClock.elapsedRealtime() - startMs;
@@ -2416,13 +2250,20 @@ public final class Camera2SessionHook {
         }
         try {
             Surface surface = ((ImageReader) imageReader).getSurface();
+            if (!shouldKeepRealReaderSurface(surface) || !pendingJpegSurfaces.contains(surface)) {
+                return false;
+            }
             if (image.getPlanes() == null || image.getPlanes().length == 0) {
                 LogUtil.log("【CS】JPEG Image 无可写 Plane，放弃替换");
                 return false;
             }
             ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-            if (buffer == null || buffer.isReadOnly()) {
-                LogUtil.log("【CS】JPEG Plane Buffer 不可用或只读，放弃替换");
+            if (buffer == null) {
+                LogUtil.log("【CS】JPEG Plane Buffer 为 null，放弃替换");
+                return false;
+            }
+            if (buffer.isReadOnly()) {
+                LogUtil.log("【CS】JPEG Plane Buffer 只读，放弃替换");
                 return false;
             }
 
@@ -2433,15 +2274,10 @@ public final class Camera2SessionHook {
 
             buffer.clear();
             buffer.put(jpegBytes);
-            buffer.position(0);
-            buffer.limit(jpegBytes.length);
-            try {
-                image.setCropRect(new android.graphics.Rect(0, 0, image.getWidth(), image.getHeight()));
-            } catch (Throwable ignored) {
-            }
+            buffer.flip();
             pendingJpegSurfaces.remove(surface);
             pendingPhotoSurface = null;
-            LogUtil.log("【CS】成功替换 JPEG 拍照照片为当前虚拟画面: 大小=" + jpegBytes.length + " 字节");
+            LogUtil.log("【CS】已替换 JPEG ImageReader 输出: " + surface + " 大小=" + jpegBytes.length);
             return true;
         } catch (Exception e) {
             LogUtil.log("【CS】替换 JPEG Image 失败: " + e);
@@ -2449,239 +2285,11 @@ public final class Camera2SessionHook {
         }
     }
 
-    private volatile boolean isYuvPumperRunning = false;
-    private final Runnable yuvContinuousPumpRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (!isYuvPumperRunning || isReleasing) {
-                return;
-            }
-            long startMs = SystemClock.elapsedRealtime();
-            try {
-                for (Surface surface : sessionKeptYuvSurfaces) {
-                    if (surface != null && surface.isValid()) {
-                        pumpDirectYuvFrame(surface);
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            long elapsed = SystemClock.elapsedRealtime() - startMs;
-            long delay = Math.max(10L, 33L - elapsed);
-            if (whatsappYuvPumpHandler != null && isYuvPumperRunning) {
-                whatsappYuvPumpHandler.postDelayed(this, delay);
-            }
-        }
-    };
-
-    public void startContinuousYuvPumper() {
-        if (isYuvPumperRunning) return;
-        isYuvPumperRunning = true;
-        ensureWhatsAppYuvPumpHandler();
-        if (whatsappYuvPumpHandler != null) {
-            whatsappYuvPumpHandler.post(yuvContinuousPumpRunnable);
-            LogUtil.log("【CS】30fps 持续 YUV 推送定时器已启动");
-        }
-    }
-
-    public void stopContinuousYuvPumper() {
-        isYuvPumperRunning = false;
-        if (whatsappYuvPumpHandler != null) {
-            whatsappYuvPumpHandler.removeCallbacks(yuvContinuousPumpRunnable);
-        }
-    }
-
-    private final java.util.concurrent.atomic.AtomicLong lastMonotonicPtsNs =
-            new java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtimeNanos());
-
-    public long getNextMonotonicPtsNs() {
-        long now = SystemClock.elapsedRealtimeNanos();
-        while (true) {
-            long last = lastMonotonicPtsNs.get();
-            long next = Math.max(now, last + 33_333_333L);
-            if (lastMonotonicPtsNs.compareAndSet(last, next)) {
-                return next;
-            }
-        }
-    }
-
-    /**
-     * 纳秒级单调递增 PTS + 严格 RowStride 内存跨距对齐的 Direct YUV 帧注入
-     */
-    public boolean pumpDirectYuvFrame(Surface targetSurface) {
-        if (targetSurface == null || !targetSurface.isValid() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return false;
-        }
-        MediaCodecYuvDecoder dec = yuvDecoder;
-        if (dec == null) {
-            return false;
-        }
-        MediaCodecYuvDecoder.YuvFrame yuv = dec.acquireLatestFrame();
-        if (yuv == null || yuv.yPlane == null || yuv.uPlane == null || yuv.vPlane == null) {
-            return false;
-        }
-
-        try {
-            ImageWriter writer = imageWriterMap.get(targetSurface);
-            if (writer == null) {
-                writer = ImageWriter.newInstance(targetSurface, 2);
-                imageWriterMap.put(targetSurface, writer);
-            }
-            Image image = writer.dequeueInputImage();
-            if (image == null) {
-                return false;
-            }
-
-            try {
-                copyYuvFrameToImageWithStride(yuv, image);
-                image.setTimestamp(getNextMonotonicPtsNs());
-                writer.queueInputImage(image);
-                return true;
-            } catch (Throwable t) {
-                try { image.close(); } catch (Throwable ignored) {}
-                LogUtil.log("【CS】YUV 跨距对齐写入异常: " + t.getMessage());
-            }
-        } catch (Throwable t) {
-            LogUtil.log("【CS】Direct YUV 泵送异常: " + t.getMessage());
-        }
-        return false;
-    }
-
-    private void copyYuvFrameToImageWithStride(MediaCodecYuvDecoder.YuvFrame yuv, Image image) {
-        Image.Plane[] planes = image.getPlanes();
-        if (planes == null || planes.length < 3) return;
-
-        int userRotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0) % 360;
-        if (userRotation < 0) userRotation += 360;
-
-        int imgW = image.getWidth();
-        int imgH = image.getHeight();
-        int srcW = yuv.width;
-        int srcH = yuv.height;
-
-        ByteBuffer yBuf = planes[0].getBuffer();
-        int yRowStride = planes[0].getRowStride();
-        int yPixelStride = planes[0].getPixelStride();
-        byte[] ySrc = yuv.yPlane;
-        yBuf.clear();
-
-        ByteBuffer uBuf = planes[1].getBuffer();
-        ByteBuffer vBuf = planes[2].getBuffer();
-        int uRowStride = planes[1].getRowStride();
-        int uPixelStride = planes[1].getPixelStride();
-        int vRowStride = planes[2].getRowStride();
-        int vPixelStride = planes[2].getPixelStride();
-        byte[] uSrc = yuv.uPlane;
-        byte[] vSrc = yuv.vPlane;
-        uBuf.clear();
-        vBuf.clear();
-
-        int uvW = imgW / 2;
-        int uvH = imgH / 2;
-        int srcUvW = srcW / 2;
-        int srcUvH = srcH / 2;
-
-        if (userRotation == 0) {
-            int width = Math.min(imgW, srcW);
-            int height = Math.min(imgH, srcH);
-            for (int r = 0; r < height; r++) {
-                yBuf.position(r * yRowStride);
-                int srcOffset = r * srcW;
-                if (yPixelStride == 1) {
-                    yBuf.put(ySrc, srcOffset, width);
-                } else {
-                    for (int c = 0; c < width; c++) {
-                        yBuf.put(r * yRowStride + c * yPixelStride, ySrc[srcOffset + c]);
-                    }
-                }
-            }
-            int uvWidth = width / 2;
-            int uvHeight = height / 2;
-            for (int r = 0; r < uvHeight; r++) {
-                int srcOffset = r * srcUvW;
-                for (int c = 0; c < uvWidth; c++) {
-                    uBuf.put(r * uRowStride + c * uPixelStride, uSrc[srcOffset + c]);
-                    vBuf.put(r * vRowStride + c * vPixelStride, vSrc[srcOffset + c]);
-                }
-            }
-        } else if (userRotation == 90) {
-            int width = Math.min(imgW, srcH);
-            int height = Math.min(imgH, srcW);
-            for (int r = 0; r < height; r++) {
-                for (int c = 0; c < width; c++) {
-                    int srcR = srcH - 1 - c;
-                    int srcC = r;
-                    if (srcR >= 0 && srcR < srcH && srcC >= 0 && srcC < srcW) {
-                        yBuf.put(r * yRowStride + c * yPixelStride, ySrc[srcR * srcW + srcC]);
-                    }
-                }
-            }
-            int uvWidth = width / 2;
-            int uvHeight = height / 2;
-            for (int r = 0; r < uvHeight; r++) {
-                for (int c = 0; c < uvWidth; c++) {
-                    int srcR = srcUvH - 1 - c;
-                    int srcC = r;
-                    if (srcR >= 0 && srcR < srcUvH && srcC >= 0 && srcC < srcUvW) {
-                        uBuf.put(r * uRowStride + c * uPixelStride, uSrc[srcR * srcUvW + srcC]);
-                        vBuf.put(r * vRowStride + c * vPixelStride, vSrc[srcR * srcUvW + srcC]);
-                    }
-                }
-            }
-        } else if (userRotation == 180) {
-            int width = Math.min(imgW, srcW);
-            int height = Math.min(imgH, srcH);
-            for (int r = 0; r < height; r++) {
-                int srcR = srcH - 1 - r;
-                for (int c = 0; c < width; c++) {
-                    int srcC = srcW - 1 - c;
-                    if (srcR >= 0 && srcR < srcH && srcC >= 0 && srcC < srcW) {
-                        yBuf.put(r * yRowStride + c * yPixelStride, ySrc[srcR * srcW + srcC]);
-                    }
-                }
-            }
-            int uvWidth = width / 2;
-            int uvHeight = height / 2;
-            for (int r = 0; r < uvHeight; r++) {
-                int srcR = srcUvH - 1 - r;
-                for (int c = 0; c < uvWidth; c++) {
-                    int srcC = srcUvW - 1 - c;
-                    if (srcR >= 0 && srcR < srcUvH && srcC >= 0 && srcC < srcUvW) {
-                        uBuf.put(r * uRowStride + c * uPixelStride, uSrc[srcR * srcUvW + srcC]);
-                        vBuf.put(r * vRowStride + c * vPixelStride, vSrc[srcR * srcUvW + srcC]);
-                    }
-                }
-            }
-        } else if (userRotation == 270) {
-            int width = Math.min(imgW, srcH);
-            int height = Math.min(imgH, srcW);
-            for (int r = 0; r < height; r++) {
-                for (int c = 0; c < width; c++) {
-                    int srcR = c;
-                    int srcC = srcW - 1 - r;
-                    if (srcR >= 0 && srcR < srcH && srcC >= 0 && srcC < srcW) {
-                        yBuf.put(r * yRowStride + c * yPixelStride, ySrc[srcR * srcW + srcC]);
-                    }
-                }
-            }
-            int uvWidth = width / 2;
-            int uvHeight = height / 2;
-            for (int r = 0; r < uvHeight; r++) {
-                for (int c = 0; c < uvWidth; c++) {
-                    int srcR = c;
-                    int srcC = srcUvW - 1 - r;
-                    if (srcR >= 0 && srcR < srcUvH && srcC >= 0 && srcC < srcUvW) {
-                        uBuf.put(r * uRowStride + c * uPixelStride, uSrc[srcR * srcUvW + srcC]);
-                        vBuf.put(r * vRowStride + c * vPixelStride, vSrc[srcR * srcUvW + srcC]);
-                    }
-                }
-            }
-        }
-    }
-
     public void createOrPumpImage(Surface targetSurface) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
             return;
         try {
+            // 仅作为旧路径回退：新的 JPEG 替换逻辑在 acquireNextImage/acquireLatestImage 上完成。
             ImageWriter writer = imageWriterMap.get(targetSurface);
             if (writer == null) {
                 writer = ImageWriter.newInstance(targetSurface, 2);
@@ -2700,7 +2308,6 @@ public final class Camera2SessionHook {
             buffer.clear();
             buffer.put(jpegBytes);
             buffer.flip();
-            image.setTimestamp(getNextMonotonicPtsNs());
             writer.queueInputImage(image);
             LogUtil.log("【CS】成功泵入一张伪造图片 (" + jpegBytes.length + " bytes)");
         } catch (Exception e) {

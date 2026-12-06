@@ -97,8 +97,7 @@ public class MicrophoneHandler implements ICameraHandler {
 
     private static boolean isMicHookEnabled() {
         try {
-            return !SwitchablePreview.useOriginalCamera()
-                    && VideoManager.getConfig().getBoolean(ConfigManager.KEY_ENABLE_MIC_HOOK, false);
+            return VideoManager.getConfig().getBoolean(ConfigManager.KEY_ENABLE_MIC_HOOK, false);
         } catch (Exception e) {
             return false;
         }

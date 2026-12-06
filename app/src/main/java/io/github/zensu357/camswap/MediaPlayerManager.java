@@ -1,12 +1,8 @@
 package io.github.zensu357.camswap;
 
 import android.media.MediaPlayer;
-import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.view.Surface;
-
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.zensu357.camswap.utils.LogUtil;
 import io.github.zensu357.camswap.utils.VideoManager;
@@ -21,7 +17,6 @@ import io.github.zensu357.camswap.utils.VideoManager;
  */
 public final class MediaPlayerManager {
     private final Object mediaLock = new Object();
-    private final Map<MediaPlayer, ParcelFileDescriptor> activePfds = new ConcurrentHashMap<>();
     private String currentPackageName;
     private volatile long lastCamera2PlaybackStartRealtimeMs;
     private volatile int lastCamera2PlaybackDurationMs;
@@ -58,17 +53,6 @@ public final class MediaPlayerManager {
     /** Set current package name (future per-app video). */
     public void setPackageName(String packageName) {
         this.currentPackageName = packageName;
-    }
-
-    void updateCameraSourceVolume() {
-        float volume = !SwitchablePreview.useOriginalCamera()
-                && VideoManager.getConfig().getBoolean(ConfigManager.KEY_PLAY_VIDEO_SOUND, false) ? 1f : 0f;
-        for (MediaPlayer player : new MediaPlayer[] { c2_player, c2_player_1 }) {
-            if (player != null) {
-                try { player.setVolume(volume, volume); } catch (IllegalStateException ignored) {}
-            }
-        }
-        if (streamBackend != null) streamBackend.setVolume(volume);
     }
 
     /**
@@ -260,41 +244,9 @@ public final class MediaPlayerManager {
         }
     }
 
-    public void bindCamera1Pfd(MediaPlayer player, ParcelFileDescriptor pfd) {
-        bindPfd(player, pfd);
-    }
-
-    public void closeCamera1Pfd(MediaPlayer player) {
-        closePfd(player);
-    }
-
-    private void bindPfd(MediaPlayer player, ParcelFileDescriptor pfd) {
-        if (player == null || pfd == null) return;
-        ParcelFileDescriptor old = activePfds.put(player, pfd);
-        if (old != null && old != pfd) {
-            try {
-                old.close();
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private void closePfd(MediaPlayer player) {
-        if (player == null) return;
-        ParcelFileDescriptor pfd = activePfds.remove(player);
-        if (pfd != null) {
-            try {
-                pfd.close();
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
     private MediaPlayer recreatePlayer(MediaPlayer old) {
-        if (old != null) {
-            closePfd(old);
+        if (old != null)
             old.release();
-        }
         return new MediaPlayer();
     }
 
@@ -384,10 +336,9 @@ public final class MediaPlayerManager {
             }
             android.os.ParcelFileDescriptor pfd = VideoManager.getVideoPFD();
             if (pfd != null) {
-                bindPfd(player, pfd);
                 player.setDataSource(pfd.getFileDescriptor());
+                pfd.close();
             } else {
-                closePfd(player);
                 player.setDataSource(getVideoPath());
             }
             player.prepare();
@@ -461,7 +412,6 @@ public final class MediaPlayerManager {
     private void stopAndRelease(MediaPlayer player) {
         if (player == null)
             return;
-        closePfd(player);
         try {
             player.stop();
         } catch (Exception ignored) {
@@ -475,96 +425,60 @@ public final class MediaPlayerManager {
 
     private void setupMediaPlayer(MediaPlayer player, GLVideoRenderer[] rendererRef,
             SurfaceRelay[] relayRef, Surface targetSurface, String tag, boolean playSound) {
-        if (targetSurface == null) {
-            LogUtil.w("【CS】【播放器】[" + tag + "] 目标 Surface 为 null，跳过初始化");
+        if (targetSurface == null)
             return;
-        }
-        boolean isSurfaceValid = targetSurface.isValid();
-        LogUtil.log("【CS】【播放器】[" + tag + "] 开始配置 MediaPlayer -> TargetSurface: "
-                + targetSurface + " (isValid=" + isSurfaceValid + ")");
-        if (!isSurfaceValid) {
-            LogUtil.w("【CS】【播放器】【警告】[" + tag + "] 目标 Surface 已失效 (isValid=false)，可能会导致渲染黑屏或失败！");
-        }
-
         GLVideoRenderer.releaseSafely(rendererRef[0]);
         SurfaceRelay.releaseSafely(relayRef[0]);
-        rendererRef[0] = null;
-        relayRef[0] = null;
-
+        // 预览渲染器旋转固定为 0°：应用（如 WhatsApp）会对预览自行应用相机传感器旋转，
+        // CamSwap 不应再叠加旋转，否则本机画面会被双重旋转。
+        // video_rotation_offset 仅在 YUV 截帧时通过 captureFrameForYuv 应用，确保对方画面正确。
+        rendererRef[0] = GLVideoRenderer.createSafely(targetSurface, tag);
         if (!playSound)
             player.setVolume(0, 0);
         player.setLooping(true);
         try {
-            // 预览渲染器旋转固定为 0°：应用（如 WhatsApp、LINE）会对预览自行应用相机传感器旋转，
-            // CamSwap 不应再叠加旋转，否则本机画面会被双重旋转。
-            // video_rotation_offset 仅在 YUV 截帧时通过 captureFrameForYuv 应用，确保对方画面正确。
-            int rotation = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0);
-            rendererRef[0] = GLVideoRenderer.createSafely(targetSurface, tag);
             if (rendererRef[0] != null) {
                 player.setSurface(rendererRef[0].getInputSurface());
-                rendererRef[0].setRotation(rotation);
-                LogUtil.log("【CS】【GL】[" + tag + "] 成功挂载 GL 渲染器 (旋转:" + rotation + "°, InputSurface: "
-                        + rendererRef[0].getInputSurface() + ")");
+                rendererRef[0].setRotation(0);
+                LogUtil.log("【CS】【GL】" + tag + " 使用 GL 渲染器 (旋转:0°)");
             } else {
-                LogUtil.w("【CS】【Relay】[" + tag + "] GL 渲染器创建失败，尝试回退到 SurfaceTexture 中继");
+                LogUtil.log("【CS】【Relay】" + tag + " GL 失败，尝试 SurfaceTexture 中继");
                 relayRef[0] = SurfaceRelay.createSafely(targetSurface, tag);
                 if (relayRef[0] != null) {
                     player.setSurface(relayRef[0].getInputSurface());
-                    relayRef[0].setRotation(rotation);
-                    LogUtil.log("【CS】【Relay】[" + tag + "] 挂载 Relay 渲染器成功 (旋转:" + rotation + "°)");
+                    relayRef[0].setRotation(0);
+                    LogUtil.log("【CS】【Relay】" + tag + " 使用 Relay 渲染器 (旋转:0°)");
                 } else {
                     player.setSurface(targetSurface);
-                    LogUtil.w("【CS】【播放器】[" + tag + "] 回退到直接绑定 TargetSurface（无 GL/Relay 加速）");
+                    LogUtil.log("【CS】" + tag + " 回退到直接 Surface（无旋转）");
                 }
             }
 
             android.os.ParcelFileDescriptor pfd = VideoManager.getVideoPFD();
-            String currentPath = getVideoPath();
             if (pfd != null) {
-                bindPfd(player, pfd);
                 player.setDataSource(pfd.getFileDescriptor());
-                LogUtil.log("【CS】【播放器】[" + tag + "] 使用 ContentProvider PFD 数据源: fd="
-                        + pfd.getFd() + " (路径=" + currentPath + ")");
+                pfd.close();
             } else {
-                closePfd(player);
-                player.setDataSource(currentPath);
-                LogUtil.log("【CS】【播放器】[" + tag + "] 使用本地直接文件数据源: " + currentPath);
+                player.setDataSource(getVideoPath());
             }
-
             player.setOnErrorListener((mp, what, extra) -> {
-                String diagnosis = LogUtil.explainMediaPlayerError(what, extra);
-                LogUtil.e("【CS】【播放器】【致命错误】[" + tag + "] MediaPlayer 触发错误 -> "
-                        + diagnosis + " (what=" + what + ", extra=" + extra + ")", null);
+                LogUtil.log("【CS】[" + tag + "] MediaPlayer 错误: what=" + what + " extra=" + extra);
                 return true;
             });
-
             player.setOnInfoListener((mp, what, extra) -> {
-                if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                    LogUtil.log("【CS】【播放器】[" + tag + "] 接收到首帧渲染就绪信号 (MEDIA_INFO_VIDEO_RENDERING_START)！画面已成功上屏！");
-                } else if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START) {
-                    LogUtil.log("【CS】【播放器】[" + tag + "] 正在缓冲数据...");
-                } else if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END) {
-                    LogUtil.log("【CS】【播放器】[" + tag + "] 数据缓冲完成");
-                } else {
-                    LogUtil.log("【CS】【播放器】[" + tag + "] MediaPlayer info: what=" + what + " extra=" + extra);
+                if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START
+                        || what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START
+                        || what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                    LogUtil.log("【CS】[" + tag + "] MediaPlayer info: what=" + what);
                 }
                 return false;
             });
-
-            long prepareStart = SystemClock.elapsedRealtime();
             player.prepare();
-            long prepareDuration = SystemClock.elapsedRealtime() - prepareStart;
-
-            int videoW = player.getVideoWidth();
-            int videoH = player.getVideoHeight();
-            int duration = player.getDuration();
-
             player.start();
             markCamera2PlaybackStarted(player, tag);
-            LogUtil.log("【CS】【播放器】[" + tag + "] 播放器启动成功！(视频规格: " + videoW + "x" + videoH
-                    + ", 时长: " + duration + "ms, prepare耗时: " + prepareDuration + "ms, isPlaying=" + player.isPlaying() + ")");
+            LogUtil.log("【CS】" + tag + " 已启动播放");
         } catch (Exception e) {
-            LogUtil.e("【CS】【播放器】【初始化异常】[" + tag + "] 启动播放器失败: " + e.getMessage(), e);
+            LogUtil.log("【CS】[" + tag + "] 初始化播放器异常: " + android.util.Log.getStackTraceString(e));
         }
     }
 }

@@ -13,7 +13,6 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
@@ -71,8 +70,6 @@ public class HookMain {
     public static Class c2_state_callback;
     public static CameraDevice.StateCallback c2_state_cb;
     public static Context toast_content;
-    private static long lastImageReaderToastMs = 0L;
-    private static String lastImageReaderToastMsg = "";
 
     // =====================================================================
     // Delegates (kept for backward compatibility with Camera1/2 Handlers)
@@ -133,18 +130,22 @@ public class HookMain {
             configWatcher = new ConfigWatcher(new ConfigWatcher.Callback() {
                 @Override
                 public void onMediaSourceChanged() {
-                    if (!SwitchablePreview.useOriginalCamera()) playerManager.restartAll();
+                    String mode = VideoManager.getConfig().getString(ConfigManager.KEY_INJECTION_MODE, ConfigManager.INJECTION_MODE_LSPOSED);
+                    if (ConfigManager.INJECTION_MODE_CAMSERVER.equals(mode)) {
+                        playerManager.releaseAllRenderers();
+                        return;
+                    }
+                    playerManager.restartAll();
                     camera2Hook.restartYuvDecoderForSourceChange();
                 }
 
                 @Override
-                public void onCameraSourceChanged() {
-                    Camera1Handler.applyCameraSource();
-                    camera2Hook.onCameraSourceChanged();
-                }
-
-                @Override
                 public void onRotationChanged(int degrees) {
+                    String mode = VideoManager.getConfig().getString(ConfigManager.KEY_INJECTION_MODE, ConfigManager.INJECTION_MODE_LSPOSED);
+                    if (ConfigManager.INJECTION_MODE_CAMSERVER.equals(mode)) {
+                        playerManager.releaseAllRenderers();
+                        return;
+                    }
                     playerManager.updateRotation(degrees);
                     camera2Hook.restartYuvDecoderForSourceChange();
                 }
@@ -172,18 +173,23 @@ public class HookMain {
             return;
         }
 
+        // Check if in Root Mode (CameraServer) -> If in Root mode, bypass LSPosed app-level hooks
+        String injectionMode = getConfig().getString(ConfigManager.KEY_INJECTION_MODE, ConfigManager.INJECTION_MODE_LSPOSED);
+        if (ConfigManager.INJECTION_MODE_CAMSERVER.equals(injectionMode)) {
+            LogUtil.log("【CS】当前处于 Root Mode (CameraServer) 模式，已跳过 App 级 LSPosed Hook");
+            return;
+        }
+
         Set<String> targetPackages = getConfig().getTargetPackages();
         if (!targetPackages.isEmpty() && !targetPackages.contains(packageName)) {
             return;
         }
 
         camera2Hook.setCurrentPackageName(packageName);
-        playerManager.setPackageName(packageName);
 
         // Initialize Camera Handlers
         new Camera1Handler().init(packageContext);
         new Camera2Handler().init(packageContext);
-        new LineElsaHandler().init(packageContext);
 
         // Initialize Microphone Handler
         new MicrophoneHandler().init(packageContext);
@@ -431,7 +437,6 @@ public class HookMain {
         }
 
         ImageReader imageReader = (ImageReader) thisObject;
-        if (SwitchablePreview.useOriginalCamera()) return chain.proceed(args);
         Surface surface = imageReader.getSurface();
         Object result;
         boolean isYuvReader = false;
@@ -439,11 +444,10 @@ public class HookMain {
             isYuvReader = imageReader.getImageFormat() == android.graphics.ImageFormat.YUV_420_888;
         } catch (Throwable ignored) {
         }
-        String pkg = camera2Hook.getCurrentPackageName();
-        boolean isLineOrWa = Camera2SessionHook.isWhatsAppPackage(pkg) || Camera2SessionHook.isLinePackage(pkg);
-        boolean shouldInterceptYuv = isYuvReader && isLineOrWa && !camera2Hook.shouldBypassYuvAcquireHook(surface);
 
-        if (!shouldInterceptYuv) {
+        if (!isYuvReader
+                || camera2Hook.shouldBypassYuvAcquireHook(surface)
+                || !camera2Hook.shouldKeepYuvReaderSurfaceForCurrentPackage(surface)) {
             try {
                 result = chain.proceed(args);
             } catch (UnsupportedOperationException e) {
@@ -455,9 +459,6 @@ public class HookMain {
         } else {
             try {
                 result = acquireFakeWhatsAppYuvImage(imageReader, surface, args, originInvoker);
-                if (result == null) {
-                    result = chain.proceed(args);
-                }
             } catch (Throwable t) {
                 LogUtil.log("【CS】YUV ImageReader 兼容处理失败: " + t);
                 result = chain.proceed(args);
@@ -497,10 +498,13 @@ public class HookMain {
             return result;
         }
         try {
-            Image image = (Image) result;
-            if (image.getFormat() == android.graphics.ImageFormat.JPEG || camera2Hook.isJpegReaderSurface(surface)) {
-                camera2Hook.replaceJpegImageIfNeeded(imageReader, image);
+            if (!getConfig().getBoolean(ConfigManager.KEY_ENABLE_PHOTO_FAKE, false)) {
+                return result;
             }
+            if (!camera2Hook.isJpegReaderSurface(surface)) {
+                return result;
+            }
+            camera2Hook.replaceJpegImageIfNeeded(imageReader, (Image) result);
         } catch (Exception e) {
             LogUtil.log("【CS】处理 ImageReader 结果失败: " + e);
         }
@@ -508,7 +512,6 @@ public class HookMain {
     }
 
     private void onImageReaderNewInstanceBefore(Object[] args) {
-        if (camera2Hook.shouldSkipImageReaderTracking()) return;
         if (args == null || args.length < 3) {
             return;
         }
@@ -518,16 +521,10 @@ public class HookMain {
         imageReaderFormat = (int) args[2];
         need_to_show_toast = !getConfig().getBoolean(ConfigManager.KEY_DISABLE_TOAST, false);
         if (toast_content != null && need_to_show_toast) {
-            String msg = "渲染器: 宽 " + args[0] + "px  高 " + args[1] + "px";
-            long now = SystemClock.elapsedRealtime();
-            if (now - lastImageReaderToastMs > 4000L || !msg.equals(lastImageReaderToastMsg)) {
-                lastImageReaderToastMs = now;
-                lastImageReaderToastMsg = msg;
-                try {
-                    showToast(msg);
-                } catch (Exception e) {
-                    LogUtil.log("【CS】[toast]" + e.toString());
-                }
+            try {
+                showToast("渲染器: 宽 " + args[0] + "px  高 " + args[1] + "px");
+            } catch (Exception e) {
+                LogUtil.log("【CS】[toast]" + e.toString());
             }
         }
     }
