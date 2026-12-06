@@ -43,6 +43,11 @@ jobs:
         run: |
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           printf 'ndk.dir=%s\n' "$ANDROID_HOME/ndk/25.1.8937393" >> local.properties
+          # Stable release signing key, so APK updates install over each other.
+          printf 'storeFile=%s\n' "keystore/vcar-free.jks" >> local.properties
+          printf 'storePassword=%s\n' "vcarfree2026" >> local.properties
+          printf 'keyAlias=%s\n' "vcarfree" >> local.properties
+          printf 'keyPassword=%s\n' "vcarfree2026" >> local.properties
 
       - name: Build release APK (arm64-v8a)
         run: ./gradlew assembleRelease --no-daemon --stacktrace
